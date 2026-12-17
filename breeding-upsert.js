@@ -1,23 +1,24 @@
 require('dotenv').config();
 const mysql = require('mysql2/promise');
+const { acquireLock, releaseLock } = require('./lock');
 
 const config = {
     source: {
-        host: process.env.SOURCE_DB_HOST,
-        port: process.env.SOURCE_DB_PORT || 3306,
-        user: process.env.SOURCE_DB_USER,
-        password: process.env.SOURCE_DB_PASSWORD,
-        database: process.env.SOURCE_DB_NAME,
+        host: process.env.BREEDING_SOURCE_DB_HOST,
+        port: process.env.BREEDING_SOURCE_DB_PORT || 3306,
+        user: process.env.BREEDING_SOURCE_DB_USER,
+        password: process.env.BREEDING_SOURCE_DB_PASSWORD,
+        database: process.env.BREEDING_SOURCE_DB_NAME,
         connectTimeout: 60000,
         dateStrings: true,
         compress: true
     },
     dest: {
-        host: process.env.DEST_DB_HOST,
-        port: process.env.DEST_DB_PORT,
-        user: process.env.DEST_DB_USER,
-        password: process.env.DEST_DB_PASSWORD,
-        database: process.env.DEST_DB_NAME,
+        host: process.env.BREEDING_DEST_DB_HOST,
+        port: process.env.BREEDING_DEST_DB_PORT,
+        user: process.env.BREEDING_DEST_DB_USER,
+        password: process.env.BREEDING_DEST_DB_PASSWORD,
+        database: process.env.BREEDING_DEST_DB_NAME,
         multipleStatements: true,
         dateStrings: true
     }
@@ -25,6 +26,8 @@ const config = {
 
 async function runUpsert() {
     // console.time('Total Waktu Sync'); // Optional: matikan timer biar log cron bersih
+    if (!acquireLock('breeding-upsert')) return;
+
     let sourcePool, destPool;
 
     try {
@@ -126,19 +129,53 @@ async function runUpsert() {
 
                 if (changes.length > 0) {
                     const columns = Object.keys(changes[0]);
-                    const values = changes.map(row => Object.values(row));
-                    const placeholders = changes.map(() => `(${columns.map(() => '?').join(', ')})`).join(', ');
-                    const flatValues = values.flat();
-
                     const escapedColumns = columns.map(col => `\`${col}\``).join(', ');
                     const updateOnDuplicate = columns.map(f => `\`${f}\` = VALUES(\`${f}\`)`).join(', ');
+                    const rowPlaceholder = `(${columns.map(() => '?').join(', ')})`;
 
-                    const sql = `INSERT INTO ?? (${escapedColumns}) VALUES ${placeholders} 
-                                 ON DUPLICATE KEY UPDATE ${updateOnDuplicate}`;
+                    // ======================================================
+                    // 4. INSERT PER-CHUNK (ANTI SATU-BARIS-RUSAK-BIKIN-SEMUA-GAGAL)
+                    // ======================================================
+                    // Sebelumnya semua baris digabung jadi 1 statement INSERT raksasa:
+                    // kalau 1 baris kena error (deadlock, data invalid, dll), SEMUA baris
+                    // di batch itu ikut gagal & silently ke-skip selamanya (cursor sudah
+                    // kadung maju di run berikutnya). Sekarang di-chunk kecil dulu,
+                    // dan kalau chunk gagal baru di-retry satu-satu biar baris valid
+                    // tetap masuk dan baris bermasalah ketahuan jelas pk-nya.
+                    const CHUNK_SIZE = 200;
+                    let syncedCount = 0;
+                    const failedRows = [];
 
-                    await destPool.query(sql, [tableName, ...flatValues]);
-                    console.log(`[${tableName}] ⚡ Synced ${changes.length} rows.`);
-                } 
+                    for (let i = 0; i < changes.length; i += CHUNK_SIZE) {
+                        const chunk = changes.slice(i, i + CHUNK_SIZE);
+                        const placeholders = chunk.map(() => rowPlaceholder).join(', ');
+                        const flatValues = chunk.map(row => Object.values(row)).flat();
+                        const sql = `INSERT INTO ?? (${escapedColumns}) VALUES ${placeholders}
+                                     ON DUPLICATE KEY UPDATE ${updateOnDuplicate}`;
+
+                        try {
+                            await destPool.query(sql, [tableName, ...flatValues]);
+                            syncedCount += chunk.length;
+                        } catch (chunkErr) {
+                            for (const row of chunk) {
+                                const rowSql = `INSERT INTO ?? (${escapedColumns}) VALUES ${rowPlaceholder}
+                                                ON DUPLICATE KEY UPDATE ${updateOnDuplicate}`;
+                                try {
+                                    await destPool.query(rowSql, [tableName, ...Object.values(row)]);
+                                    syncedCount++;
+                                } catch (rowErr) {
+                                    failedRows.push({ pk: row[pk], error: rowErr.message });
+                                }
+                            }
+                        }
+                    }
+
+                    if (syncedCount > 0) console.log(`[${tableName}] ⚡ Synced ${syncedCount}/${changes.length} rows.`);
+                    if (failedRows.length > 0) {
+                        console.error(`[${tableName}] ⚠️ ${failedRows.length} baris GAGAL disync (perlu dicek/manual fix, gak akan otomatis diulang lagi):`);
+                        failedRows.forEach(f => console.error(`     - pk=${f.pk}: ${f.error}`));
+                    }
+                }
                 // else { console.log(`[${tableName}] 👌 Up-to-date.`); } // Silent aja biar log cron gak penuh
 
             } catch (loopErr) {
@@ -151,6 +188,7 @@ async function runUpsert() {
     } finally {
         if (sourcePool) await sourcePool.end();
         if (destPool) await destPool.end();
+        releaseLock('breeding-upsert');
         // console.timeEnd('Total Waktu Sync');
     }
 }

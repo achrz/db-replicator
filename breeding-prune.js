@@ -1,13 +1,14 @@
 require('dotenv').config();
 const mysql = require('mysql2/promise');
+const { acquireLock, releaseLock } = require('./lock');
 
 const config = {
     source: {
-        host: process.env.SOURCE_DB_HOST,
-        port: process.env.SOURCE_DB_PORT || 3306,
-        user: process.env.SOURCE_DB_USER,
-        password: process.env.SOURCE_DB_PASSWORD,
-        database: process.env.SOURCE_DB_NAME,
+        host: process.env.BREEDING_SOURCE_DB_HOST,
+        port: process.env.BREEDING_SOURCE_DB_PORT || 3306,
+        user: process.env.BREEDING_SOURCE_DB_USER,
+        password: process.env.BREEDING_SOURCE_DB_PASSWORD,
+        database: process.env.BREEDING_SOURCE_DB_NAME,
         connectTimeout: 60000,
         compress: true,
         // --- TAMBAHAN PENTING ---
@@ -19,11 +20,11 @@ const config = {
         keepAliveInitialDelay: 0  // Langsung aktifkan keep-alive
     },
     dest: {
-        host: process.env.DEST_DB_HOST,
-        port: process.env.DEST_DB_PORT,
-        user: process.env.DEST_DB_USER,
-        password: process.env.DEST_DB_PASSWORD,
-        database: process.env.DEST_DB_NAME,
+        host: process.env.BREEDING_DEST_DB_HOST,
+        port: process.env.BREEDING_DEST_DB_PORT,
+        user: process.env.BREEDING_DEST_DB_USER,
+        password: process.env.BREEDING_DEST_DB_PASSWORD,
+        database: process.env.BREEDING_DEST_DB_NAME,
         supportBigNumbers: true,
         bigNumberStrings: true,
         multipleStatements: true,
@@ -34,6 +35,8 @@ const config = {
 };
 
 async function runPrune() {
+    if (!acquireLock('breeding-prune')) return;
+
     let sourcePool, destPool;
     let totalDeletedGlobal = 0; // Statistik global
 
@@ -124,6 +127,7 @@ async function runPrune() {
     } finally {
         if (sourcePool) await sourcePool.end();
         if (destPool) await destPool.end();
+        releaseLock('breeding-prune');
         console.log(`✅ Selesai. Total data dibersihkan: ${totalDeletedGlobal}`);
     }
 }

@@ -7,9 +7,9 @@ const mysql = require('mysql2/promise');
 // Tulis nama tabel yang mau di-resync di sini.
 // Script hanya akan memproses tabel ini saja.
 const TARGET_TABLES = [
-    // 'tb_culling',
+    'tb_culling',
     // 'tb_feedtime', 
-    'tb_konsumsi',
+    // 'tb_konsumsi',
 ];
 // ==========================================
 
